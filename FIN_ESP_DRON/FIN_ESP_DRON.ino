@@ -17,6 +17,32 @@ bool pid_leido = false;       //true cuando ya se leyeron los PID reales de la S
 long startTime, elapsedTime, startTime2, elapsedTime2;
 bool flag=0;
 int16_t roll, pitch, yaw, arm, thr, rolld, pitchd, p_roll, i_roll, d_roll, yawd;
+
+// ---------------- Failsafe ----------------
+// Si no llega ningun comando de la PC en FAILSAFE_MS, se desarma y el throttle va a 0.
+// Despues de un failsafe con el dron armado, no se vuelve a armar hasta que la
+// interfaz mande arm=0 (evita que re-arme solo con el throttle arriba al volver el enlace).
+#define FAILSAFE_MS 500
+volatile uint32_t t_ultimo_cmd = 0;     // millis() del ultimo comando valido
+volatile bool hay_cmd = false;          // true despues del primer comando recibido
+bool bloqueo_rearme = false;
+
+// Comandos tal como llegan de la PC (los escribe el callback de ESP-NOW)
+volatile int16_t cmd_arm = 0, cmd_thr = 0, cmd_rolld = 0, cmd_pitchd = 0, cmd_yawd = 0;
+// PID pedidos por la interfaz. P < 0 significa "no tocar los PID del FC".
+volatile int16_t cmd_p = -1, cmd_i = -1, cmd_d = -1;
+bool pid_override = false;              // true si la interfaz pidio PID propios
+int16_t pid_fc[3] = {-1, -1, -1};       // PID de roll ORIGINALES leidos de la Skyline32
+uint8_t pid_original[30];               // bloque PID completo original (para restaurarlo)
+bool restaurar_pid = false;             // escribir una vez el bloque original en la Skyline32
+
+// Bits del campo "arm" en la telemetria (dron -> PC)
+#define ST_ARMADO      0x01   // salida de ARM en alto
+#define ST_ENLACE_OK   0x02   // llegan comandos de la PC (sin failsafe)
+#define ST_PID_LEIDO   0x04   // se leyeron los PID de la Skyline32
+#define ST_PID_OVERRIDE 0x08  // se estan escribiendo los PID de la interfaz
+#define ST_BLOQUEO     0x10   // re-armado bloqueado tras failsafe (manda arm=0 para liberar)
+#define ST_FW_ECO      0x80   // firmware con eco de comandos (si falta: firmware viejo)
 int ch1, ch2, ch3, ch4, ch5; //variables for PWM outputs
 
 //PWM output pins
@@ -45,6 +71,10 @@ uint8_t esp32_pc_mac[] = {0x04, 0xB2, 0x47, 0x97, 0x77, 0xA0};
 // ============================================================
 uint8_t esp32_visor_mac[] = {0xA0, 0xB7, 0x65, 0x14, 0x3E, 0xF4}; 
 bool visor_activo = false;
+
+// Paquetes ignorados porque no venian de la ESP de la PC (para diagnostico)
+volatile uint32_t paquetes_ajenos = 0;
+uint8_t mac_ajena[6];
 
 //Structure for ESP-NOW messages
 struct esp_now_msg{
@@ -80,40 +110,27 @@ void enviar(esp_now_msg msg){
 
 //callback function to receive ESP-NOW messages
 //(firma nueva del core 3.x: recibe esp_now_recv_info_t en lugar de la MAC)
+//Solo acepta comandos de la ESP de la PC: cualquier otra placa que transmita se ignora.
 void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *datas, int data_len) {
   if (data_len < (int)sizeof(esp_now_msg)) return;  // ignora paquetes incompletos
+  if (memcmp(info->src_addr, esp32_pc_mac, 6) != 0) {
+    memcpy(mac_ajena, info->src_addr, 6);
+    paquetes_ajenos++;
+    return;
+  }
 
   esp_now_msg msg_rec;
   memcpy(&msg_rec, datas, sizeof(msg_rec));
-  arm = msg_rec.arm;
-  thr = msg_rec.thr;
-  rolld = msg_rec.rolld;
-  pitchd = msg_rec.pitchd;
-  yawd = msg_rec.yawd;
-  PIDitems[0] = msg_rec.p_roll;
-  PIDitems[1] = msg_rec.i_roll;
-  PIDitems[2] = msg_rec.d_roll;
-#if PITCH_IGUAL_A_ROLL
-  PIDitems[3] = msg_rec.p_roll;
-  PIDitems[4] = msg_rec.i_roll;
-  PIDitems[5] = msg_rec.d_roll;
-#endif
-
-  Serial.print(arm);
-  Serial.print(",");
-  Serial.print(thr);
-  Serial.print(",");
-  Serial.print(rolld);
-  Serial.print(",");
-  Serial.print(pitchd);
-  Serial.print(",");
-  Serial.print(PIDitems[0]);
-  Serial.print(",");
-  Serial.print(PIDitems[1]);
-  Serial.print(",");
-  Serial.print(PIDitems[2]);
-  Serial.print(",");
-  Serial.println(yawd);
+  cmd_arm = msg_rec.arm;
+  cmd_thr = msg_rec.thr;
+  cmd_rolld = msg_rec.rolld;
+  cmd_pitchd = msg_rec.pitchd;
+  cmd_yawd = msg_rec.yawd;
+  cmd_p = msg_rec.p_roll;
+  cmd_i = msg_rec.i_roll;
+  cmd_d = msg_rec.d_roll;
+  t_ultimo_cmd = millis();
+  hay_cmd = true;
 }
 
 //function to send MSP commands to the Flight Controller
@@ -176,9 +193,13 @@ bool leerPIDdelFC() {
   while (Serial2.available()) Serial2.read();
   sendMSP(MSP_pid, NULL, 0);
   int n = leerMSP(MSP_pid, buf, 30, 100);
-  if (n > 0) {
+  if (n >= 3) {
     memcpy(PIDitems, buf, n);
+    memcpy(pid_original, buf, n);
     pid_len = n;
+    pid_fc[0] = buf[0];   // se guardan los originales para reportarlos a la interfaz
+    pid_fc[1] = buf[1];
+    pid_fc[2] = buf[2];
     return true;
   }
   return false;
@@ -220,6 +241,8 @@ void setup() {
   if (esp_now_add_peer(&peer) != ESP_OK) {
     Serial.println("Error al agregar el peer (revisa la MAC)");
   }
+  Serial.print("MAC de esta placa (ESP del dron): ");
+  Serial.println(WiFi.macAddress());   // debe coincidir con esp32_dron_mac[] de FIN_ESP_PC.ino
   //3ra ESP (visor 3D en la 2da PC): solo si se configuro su MAC
   for (int i = 0; i < 6; i++) {
     if (esp32_visor_mac[i] != 0) visor_activo = true;
@@ -245,13 +268,61 @@ void setup() {
   startTime2=millis();
 }
 
+//Aplica el failsafe y copia los comandos recibidos a las variables que usa el loop
+void actualizarComandos() {
+  bool enlace_ok = hay_cmd && (millis() - t_ultimo_cmd < FAILSAFE_MS);
+  int16_t a = cmd_arm, t = cmd_thr, r = cmd_rolld, pd = cmd_pitchd, y = cmd_yawd;
+
+  if (!enlace_ok) {
+    if (arm == 1 && !bloqueo_rearme) {
+      bloqueo_rearme = true;
+      Serial.println("FAILSAFE: sin comandos de la PC, se desarma");
+    }
+    a = 0; t = 0; r = 0; pd = 0; y = 0;
+  } else if (bloqueo_rearme) {
+    if (a == 0) {
+      bloqueo_rearme = false;          // la interfaz ya mando desarmar: se libera
+    } else {
+      a = 0; t = 0;                    // sigue bloqueado hasta ver arm=0
+    }
+  }
+
+  arm = a;
+  thr = constrain((int)t, 0, 100);
+  rolld = constrain((int)r, -50, 50);
+  pitchd = constrain((int)pd, -50, 50);
+  yawd = constrain((int)y, -50, 50);
+
+  //PID: solo si la interfaz los pide (P >= 0). Si no, se respetan los del FC.
+  int16_t p = cmd_p, i = cmd_i, d = cmd_d;
+  if (enlace_ok && p >= 0 && i >= 0 && d >= 0) {
+    PIDitems[0] = constrain((int)p, 0, 255);
+    PIDitems[1] = constrain((int)i, 0, 255);
+    PIDitems[2] = constrain((int)d, 0, 255);
+#if PITCH_IGUAL_A_ROLL
+    PIDitems[3] = PIDitems[0];
+    PIDitems[4] = PIDitems[1];
+    PIDitems[5] = PIDitems[2];
+#endif
+    pid_override = true;
+  } else if (enlace_ok && pid_override) {
+    //La interfaz dejo de pedir PID propios: se regresan los originales del FC (una vez)
+    pid_override = false;
+    if (pid_leido) {
+      memcpy(PIDitems, pid_original, pid_len);
+      restaurar_pid = true;
+    }
+  }
+}
+
 void loop() {
+  actualizarComandos();
+
   //calculate desired PWM outputs
   ch1 = round(((rolld+50) * 205) / 100 + 205);
   ch2 = round(((pitchd+50) * 205) / 100 + 205);
   ch3 = round((thr-0)*(410 - 205)/(100 - 0) + 205);
-  int yaw_cmd = constrain((int)yawd, -50, 50);   // limita el comando de yaw
-  ch4 = ((yaw_cmd + 50) * 205) / 100 + 205;      // yawd = 0 -> 307 (neutro)
+  ch4 = ((yawd + 50) * 205) / 100 + 205;          // yawd = 0 -> 307 (neutro)
   if(arm == 1){
     ch5 = 410;
   }
@@ -266,27 +337,47 @@ void loop() {
   ledcWrite(PIN_YAW,   ch4);
   ledcWrite(PIN_ARM,   ch5);
 
-  //Leer la actitud cada 60 ms y mandarla por ESP-NOW (a la PC y al visor)
+  //Leer la actitud cada 60 ms y mandarla por ESP-NOW (a la PC y al visor),
+  //junto con el ECO de lo que el dron esta aplicando de verdad.
   if (millis() - startTime >= 60) {
     leerActitud();
 
+    bool enlace_ok = hay_cmd && (millis() - t_ultimo_cmd < FAILSAFE_MS);
     esp_now_msg msg;
     memset(&msg, 0, sizeof(msg));
     msg.roll = roll;
     msg.pitch = pitch;
     msg.yaw = yaw;
+    msg.arm = ST_FW_ECO
+            | (arm == 1      ? ST_ARMADO : 0)
+            | (enlace_ok     ? ST_ENLACE_OK : 0)
+            | (pid_leido     ? ST_PID_LEIDO : 0)
+            | (pid_override  ? ST_PID_OVERRIDE : 0)
+            | (bloqueo_rearme ? ST_BLOQUEO : 0);
+    msg.thr = thr;
+    msg.rolld = rolld;
+    msg.pitchd = pitchd;
+    msg.yawd = yawd;
+    //PID de roll: los que se estan escribiendo (override) o los originales del FC (-1 si aun no se leen)
+    msg.p_roll = pid_override ? PIDitems[0] : pid_fc[0];
+    msg.i_roll = pid_override ? PIDitems[1] : pid_fc[1];
+    msg.d_roll = pid_override ? PIDitems[2] : pid_fc[2];
     enviar(msg);
     startTime = millis();
   }
 
-  //Cada 500 ms: primero se leen los PID de la Skyline32; despues solo se actualizan
-  //los de roll (y pitch) con lo que manda la interfaz. Todo lo demas queda como esta en la Skyline32.
+  //Cada 500 ms: primero se leen los PID de la Skyline32; despues, SOLO si la interfaz
+  //pidio PID propios, se actualizan los de roll (y pitch). Todo lo demas queda como esta.
   if (millis() - startTime2 >= 500) {
     if (!pid_leido) {
       pid_leido = leerPIDdelFC();
       if (pid_leido) {
         Serial.print("PID leidos de la Skyline32, bytes: ");
-        Serial.println(pid_len);
+        Serial.print(pid_len);
+        Serial.print("  roll P/I/D = ");
+        Serial.print(pid_fc[0]); Serial.print("/");
+        Serial.print(pid_fc[1]); Serial.print("/");
+        Serial.println(pid_fc[2]);
       } else {
         static bool avisado = false;
         if (!avisado) {
@@ -294,8 +385,36 @@ void loop() {
           avisado = true;
         }
       }
-    } else {
+    } else if (pid_override || restaurar_pid) {
       setPID();
+      if (restaurar_pid) {
+        restaurar_pid = false;
+        Serial.println("PID originales de la Skyline32 restaurados");
+      }
+    }
+
+    //Diagnostico por el monitor serial (115200) de esta placa, 2 veces por segundo
+    Serial.print("cmd arm="); Serial.print(arm);
+    Serial.print(" thr="); Serial.print(thr);
+    Serial.print(" roll_d="); Serial.print(rolld);
+    Serial.print(" pitch_d="); Serial.print(pitchd);
+    Serial.print(" yaw_d="); Serial.print(yawd);
+    Serial.print(" PID="); Serial.print(PIDitems[0]); Serial.print("/");
+    Serial.print(PIDitems[1]); Serial.print("/"); Serial.print(PIDitems[2]);
+    Serial.print(pid_override ? " (interfaz)" : " (FC)");
+    bool enlace_ok = hay_cmd && (millis() - t_ultimo_cmd < FAILSAFE_MS);
+    Serial.print(enlace_ok ? "  enlace OK" : "  SIN COMANDOS (failsafe)");
+    if (bloqueo_rearme) Serial.print("  [re-armado bloqueado: desarma en la interfaz]");
+    Serial.println();
+    if (paquetes_ajenos > 0) {
+      char m[18];
+      sprintf(m, "%02X:%02X:%02X:%02X:%02X:%02X", mac_ajena[0], mac_ajena[1], mac_ajena[2],
+              mac_ajena[3], mac_ajena[4], mac_ajena[5]);
+      Serial.print("AVISO: ");
+      Serial.print(paquetes_ajenos);
+      Serial.print(" paquete(s) ignorados de otra placa: ");
+      Serial.println(m);
+      paquetes_ajenos = 0;
     }
     startTime2 = millis();
   }

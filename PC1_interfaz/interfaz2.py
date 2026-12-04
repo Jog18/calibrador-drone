@@ -3,7 +3,10 @@
 ##
 ## Protocolo serie (compatible con FIN_ESP_PC.ino / FIN_ESP_DRON.ino actualizados):
 ##   PC -> ESP32 : "arm,throttle,roll_d,pitch_d,P,I,D,yaw_cmd\n"
-##   ESP32 -> PC : "roll,pitch,yaw\n"   (yaw opcional: con 2 valores sigue funcionando)
+##                 P,I,D = -1,-1,-1 -> no tocar los PID que ya tiene la Skyline32
+##   ESP32 -> PC : "roll,pitch,yaw,estado,thr,roll_d,pitch_d,yaw_d,P,I,D\n"
+##                 (desde "estado" es el ECO de lo que el dron aplica de verdad;
+##                  con solo "roll,pitch[,yaw]" sigue funcionando, sin eco)
 ##
 ## Mejoras respecto a interface.py:
 ##   - Tema oscuro moderno y diseño organizado en paneles
@@ -19,6 +22,8 @@
 ##   - Modo SIMULADOR para probar la interfaz sin hardware
 ##   - Yaw: lectura en vivo, gráfica y comando de giro (yaw_cmd)
 ##   - Reenvío de roll/pitch/yaw por UDP al visor 3D de la 2da PC
+##   - Estado del dron en vivo: si recibe comandos, failsafe, armado real,
+##     PID leídos del FC; los PID solo se escriben si se marca "Aplicar"
 
 import csv
 import os
@@ -49,13 +54,26 @@ PLOT_PERIOD_MS = 50      # refresco de la gráfica (~20 fps)
 KEEPALIVE_MS = 200       # reenvío periódico del comando actual
 THROTTLE_MAX = 60
 ANGLE_MAX = 50
-PID_DEFAULTS = (22, 20, 30)
+PID_FALLBACK = (40, 30, 23)  # default de roll en Baseflight/Skyline32 (si aún no se leen del FC)
 PID_MAX = 200
+THR_LOW_PCT = 10         # throttle <= 10 % (< ~1100 µs): la Skyline32 lo toma como "abajo"
+TELEMETRY_MAX_HZ = 20    # el dron manda ~12-16 Hz; más que esto = otra placa transmitiendo
+TELEMETRY_TIMEOUT_S = 1.0
+
+# Bits del campo "estado" (ver FIN_ESP_DRON.ino)
+ST_ARMADO = 0x01
+ST_ENLACE_OK = 0x02
+ST_PID_LEIDO = 0x04
+ST_PID_OVERRIDE = 0x08
+ST_BLOQUEO = 0x10
+ST_FW_ECO = 0x80
 YAW_CMD_MAX = 50         # rango del comando de yaw (-50..50, como roll/pitch)
 
 # Envío de los ángulos a la 2da PC (visor 3D) por UDP. Pon "" para desactivar.
 PC2_IP = ""              # vacío = desactivado (el visor usa la 3ra ESP). Para UDP: IP de la 2da PC
 PC2_PORT = 5005
+
+ECHO_FIELDS = ("estado", "thr", "rolld", "pitchd", "yawd", "p", "i", "d")
 
 COLORS = {
     "bg": "#1e1f26",
@@ -76,6 +94,28 @@ COLORS = {
 # ----------------------------------------------------------------------------
 # Comunicación serie
 # ----------------------------------------------------------------------------
+def parse_line(line):
+    """Convierte una línea de la ESP en (roll, pitch, yaw, eco) o None si no es de datos."""
+    parts = line.split(",")
+    if len(parts) < 2:
+        return None
+    try:
+        roll, pitch = float(parts[0]), float(parts[1])
+    except ValueError:
+        return None  # p.ej. "ESPNow Init Success"
+    try:
+        yaw = float(parts[2]) if len(parts) > 2 else None
+    except ValueError:
+        yaw = None
+    echo = None
+    if len(parts) >= 3 + len(ECHO_FIELDS):
+        try:
+            echo = dict(zip(ECHO_FIELDS, (int(float(x)) for x in parts[3:3 + len(ECHO_FIELDS)])))
+        except ValueError:
+            echo = None
+    return roll, pitch, yaw, echo
+
+
 class SerialLink:
     """Maneja el puerto serie (o el simulador) en un hilo de lectura."""
 
@@ -86,7 +126,7 @@ class SerialLink:
         self._running = False
         self._thread = None
         self._lock = threading.Lock()
-        self._sim_cmd = (0, 0, 0, 0, 0)  # arm, thr, rolld, pitchd, yawd
+        self._sim_cmd = (0, 0, 0, 0, 0, -1, -1, -1)  # arm, thr, rolld, pitchd, yawd, P, I, D
 
     @property
     def connected(self):
@@ -120,7 +160,7 @@ class SerialLink:
         if not self._running:
             return False
         if self.simulated:
-            self._sim_cmd = (arm, thr, rolld, pitchd, yawd)
+            self._sim_cmd = (arm, thr, rolld, pitchd, yawd, p, i, d)
             return True
         msg = f"{arm},{thr},{rolld},{pitchd},{p},{i},{d},{yawd}\n"
         try:
@@ -143,25 +183,21 @@ class SerialLink:
             if not raw:
                 continue
             line = raw.decode("utf-8", errors="ignore").strip()
-            parts = line.split(",")
-            if len(parts) < 2:
+            if line.startswith("AVISO"):
+                self.rx_queue.put(("aviso", line))
                 continue
-            try:
-                roll, pitch = float(parts[0]), float(parts[1])
-            except ValueError:
-                continue  # p.ej. "ESPNow Init Success"
-            try:
-                yaw = float(parts[2]) if len(parts) > 2 else None
-            except ValueError:
-                yaw = None
-            self.rx_queue.put(("data", roll, pitch, yaw))
+            parsed = parse_line(line)
+            if parsed:
+                self.rx_queue.put(("data",) + parsed)
 
     def _sim_loop(self):
         """Simula un dron de primer orden que sigue la referencia."""
         roll = pitch = yaw = 0.0
         t0 = time.time()
+        fc_pid = PID_FALLBACK
         while self._running:
-            arm, thr, rolld, pitchd, yawd = self._sim_cmd
+            arm, thr, rolld, pitchd, yawd, p, i, d = self._sim_cmd
+            override = p >= 0
             t = time.time() - t0
             if arm:
                 roll += 0.15 * (rolld - roll) + random.gauss(0, 0.6) + 0.8 * math.sin(3 * t)
@@ -170,7 +206,11 @@ class SerialLink:
             else:
                 roll *= 0.9
                 pitch *= 0.9
-            self.rx_queue.put(("data", round(roll), round(pitch), round(yaw)))
+            estado = ST_FW_ECO | ST_ENLACE_OK | ST_PID_LEIDO | (ST_ARMADO if arm else 0) | \
+                (ST_PID_OVERRIDE if override else 0)
+            pid = (p, i, d) if override else fc_pid
+            echo = dict(zip(ECHO_FIELDS, (estado, thr, rolld, pitchd, yawd) + tuple(pid)))
+            self.rx_queue.put(("data", round(roll), round(pitch), round(yaw), echo))
             time.sleep(0.07)
 
 
@@ -197,6 +237,12 @@ class App:
         self.csv_file = None
         self.csv_writer = None
 
+        self.echo = None           # último eco del dron (dict) o None
+        self.t_last_rx = 0.0       # time.time() del último dato recibido
+        self.fc_pid = None         # PID de roll originales de la Skyline32 (cuando se leen)
+        self.last_rate = 0.0
+        self.t_armed = 0.0         # momento en que se armó desde la interfaz
+
         self.t_roll = deque(maxlen=SAMPLES)
         self.t_pitch = deque(maxlen=SAMPLES)
         self.t_rolld = deque(maxlen=SAMPLES)
@@ -212,6 +258,7 @@ class App:
         self.root.after(PLOT_PERIOD_MS, self._poll)
         self.root.after(KEEPALIVE_MS, self._keepalive)
         self.root.after(1000, self._update_rate)
+        self.root.after(250, self._update_drone_status)
 
     # ------------------------------------------------------------------ estilo
     def _setup_style(self):
@@ -343,9 +390,9 @@ class App:
 
     def _build_pid(self, parent):
         f = self._panel(parent, "Sintonización PID (Roll)")
-        self.var_p = tk.IntVar(value=PID_DEFAULTS[0])
-        self.var_i = tk.IntVar(value=PID_DEFAULTS[1])
-        self.var_d = tk.IntVar(value=PID_DEFAULTS[2])
+        self.var_p = tk.IntVar(value=PID_FALLBACK[0])
+        self.var_i = tk.IntVar(value=PID_FALLBACK[1])
+        self.var_d = tk.IntVar(value=PID_FALLBACK[2])
         for col, (name, var) in enumerate((("P", self.var_p), ("I", self.var_i), ("D", self.var_d))):
             ttk.Label(f, text=name, style="Panel.TLabel", font=("Segoe UI", 10, "bold")).grid(
                 row=0, column=col, padx=6)
@@ -354,7 +401,13 @@ class App:
             sp.grid(row=1, column=col, padx=6, pady=(2, 0))
             sp.bind("<Return>", lambda e: self.send_values())
             sp.bind("<FocusOut>", lambda e: self.send_values())
-        ttk.Button(f, text="↺ Reset", command=self.reset_pid).grid(row=1, column=3, padx=(4, 0))
+        ttk.Button(f, text="↺ FC", command=self.reset_pid).grid(row=1, column=3, padx=(4, 0))
+        # Mientras NO esté marcado se mandan -1,-1,-1 y la Skyline32 conserva sus PID.
+        self.var_pid_on = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Aplicar estos PID al dron", variable=self.var_pid_on,
+                        command=self._on_pid_toggle).grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        self.lbl_pid_fc = ttk.Label(f, text="PID en el FC: sin leer", style="Muted.TLabel")
+        self.lbl_pid_fc.grid(row=3, column=0, columnspan=4, sticky="w")
 
     def _build_logging(self, parent):
         f = self._panel(parent, "Registro de datos")
@@ -380,6 +433,10 @@ class App:
             lbl = ttk.Label(box, text="—", style="Big.TLabel", foreground=color)
             lbl.pack()
             self.readouts[key] = lbl
+
+        self.lbl_drone = tk.Label(f, text="Dron: —", bg=COLORS["panel"], fg=COLORS["muted"],
+                                  font=("Segoe UI", 10, "bold"), anchor="w", justify="left", wraplength=900)
+        self.lbl_drone.grid(row=1, column=0, columnspan=len(items) + 1, sticky="ew", pady=(6, 0))
 
         bar = ttk.Frame(f, style="Panel.TFrame")
         bar.grid(row=0, column=len(items), sticky="e", padx=(10, 0))
@@ -481,9 +538,12 @@ class App:
                 return int(var.get())
             except (tk.TclError, ValueError):
                 return default
-        p = max(0, min(PID_MAX, safe(self.var_p, PID_DEFAULTS[0])))
-        i = max(0, min(PID_MAX, safe(self.var_i, PID_DEFAULTS[1])))
-        d = max(0, min(PID_MAX, safe(self.var_d, PID_DEFAULTS[2])))
+        if self.var_pid_on.get():
+            p = max(0, min(PID_MAX, safe(self.var_p, PID_FALLBACK[0])))
+            i = max(0, min(PID_MAX, safe(self.var_i, PID_FALLBACK[1])))
+            d = max(0, min(PID_MAX, safe(self.var_d, PID_FALLBACK[2])))
+        else:
+            p = i = d = -1  # no tocar los PID de la Skyline32
         return (1 if self.armed else 0, safe(self.var_thr), safe(self.var_roll), safe(self.var_pitch), p, i, d,
                 max(-YAW_CMD_MAX, min(YAW_CMD_MAX, safe(self.var_yaw))))
 
@@ -501,6 +561,7 @@ class App:
             if not messagebox.askyesno("Armar", "¿Armar los motores?\nAsegúrate de que la zona esté despejada."):
                 return
             self.armed = True
+            self.t_armed = time.time()
             self.btn_arm.config(text="DESARMAR", style="Disarm.TButton")
             self.set_status("Dron ARMADO")
             self.send_values()
@@ -521,9 +582,19 @@ class App:
         self.set_status(msg)
 
     def reset_pid(self):
-        self.var_p.set(PID_DEFAULTS[0])
-        self.var_i.set(PID_DEFAULTS[1])
-        self.var_d.set(PID_DEFAULTS[2])
+        """Vuelve a los PID originales del FC (o a los de fábrica si aún no se leen)."""
+        p, i, d = self.fc_pid or PID_FALLBACK
+        self.var_p.set(p)
+        self.var_i.set(i)
+        self.var_d.set(d)
+        self.send_values()
+        self.set_status(f"PID {p}/{i}/{d} ({'del FC' if self.fc_pid else 'de fábrica'})")
+
+    def _on_pid_toggle(self):
+        if self.var_pid_on.get():
+            self.set_status("Los PID de la interfaz se escriben en la Skyline32")
+        else:
+            self.set_status("PID: se conservan los de la Skyline32 (se restauran al reiniciarla)")
         self.send_values()
 
     def toggle_pause(self):
@@ -560,7 +631,9 @@ class App:
             messagebox.showerror("Error", f"No se pudo crear el archivo:\n{e}")
             return
         self.csv_writer = csv.writer(self.csv_file)
-        self.csv_writer.writerow(["time", "roll", "pitch", "rolld", "pitchd", "arm", "throttle", "P", "I", "D", "yaw", "yawd"])
+        self.csv_writer.writerow(["time", "roll", "pitch", "rolld", "pitchd", "arm", "throttle", "P", "I", "D", "yaw",
+                                  "yawd", "estado_dron", "thr_dron", "rolld_dron", "pitchd_dron", "yawd_dron",
+                                  "P_dron", "I_dron", "D_dron"])
         self.lbl_log.config(text=f"Guardando: {os.path.basename(name)}")
         self.set_status("Registro CSV iniciado")
 
@@ -582,7 +655,13 @@ class App:
             if item[0] == "error":
                 self.disconnect(f"Error de comunicación: {item[1]}")
                 continue
-            _, roll, pitch, yaw = item
+            if item[0] == "aviso":
+                self.set_status(item[1])
+                continue
+            _, roll, pitch, yaw, echo = item
+            self.echo = echo
+            self.t_last_rx = time.time()
+            self._learn_fc_pid(echo)
             arm, thr, rolld, pitchd, p, i, d, yawd = self.current_command()
             self.rx_count += 1
             got_data = True
@@ -594,7 +673,8 @@ class App:
                 self.t_yaw.append(yaw if yaw is not None else float("nan"))
             if self.csv_writer:
                 ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-                self.csv_writer.writerow([ts, roll, pitch, rolld, pitchd, arm, thr, p, i, d, yaw, yawd])
+                e = [echo[k] for k in ECHO_FIELDS] if echo else [""] * len(ECHO_FIELDS)
+                self.csv_writer.writerow([ts, roll, pitch, rolld, pitchd, arm, thr, p, i, d, yaw, yawd] + e)
             self._update_readouts(roll, pitch, yaw, rolld, pitchd)
             if self.udp:  # reenvío al visor 3D de la 2da PC
                 msg = f"{roll},{pitch}" + (f",{yaw}" if yaw is not None else "")
@@ -632,8 +712,73 @@ class App:
         now = time.time()
         rate = (self.rx_count - self.rx_count_last) / (now - self.rate_t)
         self.rx_count_last, self.rate_t = self.rx_count, now
+        self.last_rate = rate
         self.lbl_rate.config(text=f"{rate:.0f} Hz · {self.rx_count} paquetes")
         self.root.after(1000, self._update_rate)
+
+    # ------------------------------------------------------- estado del dron
+    def _learn_fc_pid(self, echo):
+        """Guarda los PID originales del FC y, si no se están aplicando otros, los muestra."""
+        if not echo or not (echo["estado"] & ST_PID_LEIDO) or (echo["estado"] & ST_PID_OVERRIDE):
+            return
+        pid = (echo["p"], echo["i"], echo["d"])
+        if min(pid) < 0 or pid == self.fc_pid:
+            return
+        first = self.fc_pid is None
+        self.fc_pid = pid
+        self.lbl_pid_fc.config(text=f"PID en el FC: {pid[0]} / {pid[1]} / {pid[2]}")
+        if not self.var_pid_on.get():
+            self.var_p.set(pid[0])
+            self.var_i.set(pid[1])
+            self.var_d.set(pid[2])
+        if first:
+            self.set_status(f"PID de roll leídos de la Skyline32: {pid[0]}/{pid[1]}/{pid[2]}")
+
+    def drone_status(self):
+        """Devuelve (texto, color) con el diagnóstico del enlace y del dron."""
+        c = COLORS
+        if not self.link.connected:
+            return "Dron: —", c["muted"]
+        if time.time() - self.t_last_rx > TELEMETRY_TIMEOUT_S:
+            return ("Dron: ✘ sin telemetría (¿dron apagado, esp32_pc_mac[] mal en FIN_ESP_DRON "
+                    "o puerto equivocado?)"), c["danger"]
+        e = self.echo
+        if e is None or not (e["estado"] & ST_FW_ECO):
+            return ("Dron: datos sin eco — carga el firmware nuevo en la ESP de la PC y en la del dron "
+                    "para saber si recibe comandos"), c["warn"]
+        st = e["estado"]
+        if not (st & ST_ENLACE_OK):
+            return ("Dron: ✘ NO recibe comandos (failsafe, desarmado). Revisa esp32_dron_mac[] en "
+                    "FIN_ESP_PC y esp32_pc_mac[] en FIN_ESP_DRON"), c["danger"]
+        if st & ST_BLOQUEO:
+            return "Dron: re-armado bloqueado tras failsafe → pulsa DESARMAR y vuelve a armar", c["danger"]
+
+        parts = ["Dron: ✔ recibe comandos"]
+        color = c["ok"]
+        parts.append("ARMADO" if st & ST_ARMADO else "desarmado")
+        if self.armed and not (st & ST_ARMADO) and time.time() - self.t_armed > 1.0:
+            parts.append("⚠ la interfaz armó pero el dron no")
+            color = c["warn"]
+        parts.append(f"thr {e['thr']} %")
+        if (st & ST_ARMADO) and e["thr"] <= THR_LOW_PCT:
+            parts.append(f"⚠ thr ≤ {THR_LOW_PCT} %: la Skyline32 lo toma como 'abajo' y no corrige")
+            color = c["warn"]
+        if not (st & ST_PID_LEIDO):
+            parts.append("⚠ PID sin leer del FC (revisa TX/RX ESP↔Skyline32)")
+            color = c["warn"]
+        elif st & ST_PID_OVERRIDE:
+            parts.append(f"PID interfaz {e['p']}/{e['i']}/{e['d']}")
+        else:
+            parts.append(f"PID del FC {e['p']}/{e['i']}/{e['d']}")
+        if self.last_rate > TELEMETRY_MAX_HZ:
+            parts.append(f"⚠ {self.last_rate:.0f} Hz: más de lo que manda el dron, ¿otra placa transmitiendo?")
+            color = c["warn"]
+        return " · ".join(parts), color
+
+    def _update_drone_status(self):
+        text, color = self.drone_status()
+        self.lbl_drone.config(text=text, fg=color)
+        self.root.after(250, self._update_drone_status)
 
     def on_close(self):
         if self.link.connected:
