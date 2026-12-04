@@ -1,0 +1,23 @@
+PROYECTO DRON - que va en cada lugar
+====================================
+FIN_ESP_PC/FIN_ESP_PC.ino        -> ESP conectada a la PC1 (USB)
+FIN_ESP_DRON/FIN_ESP_DRON.ino    -> ESP del dron (conectada a la Skyline32)
+FIN_ESP_VISOR/FIN_ESP_VISOR.ino  -> 3ra ESP, conectada a la PC2 (USB)
+PC1_interfaz/interfaz2.py        -> PC1: interfaz de control
+PC2_visor_3D/drone_3d_viewer.py  -> PC2: visor 3D (fuente "Serial")
+
+MACs (cada ESP guarda la MAC de a quien le envia)
+-------------------------------------------------
+- FIN_ESP_PC.ino   : esp32_dron_mac[]  = MAC de la ESP del dron
+- FIN_ESP_DRON.ino : esp32_pc_mac[]    = MAC de la ESP de la PC1
+- FIN_ESP_DRON.ino : esp32_visor_mac[] = MAC de la 3ra ESP (la imprime FIN_ESP_VISOR al arrancar)
+Formato: AA:BB:CC:DD:EE:FF  ->  {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}
+
+Orden recomendado
+-----------------
+1. Cargar FIN_ESP_VISOR y anotar su MAC (monitor serial, 115200).
+2. Poner las MAC en FIN_ESP_PC y FIN_ESP_DRON, y cargar ambos.
+3. PC1: python interfaz2.py (probar primero con el SIMULADOR).
+4. PC2: python drone_3d_viewer.py -> fuente "Serial" -> Iniciar.
+Probar sin helices la primera vez. Cerrar el monitor serial de Arduino antes de abrir la interfaz o el visor.
+Requiere: pip install pyserial matplotlib (PC1) y pip install pyserial (PC2).
