@@ -21,3 +21,22 @@ Orden recomendado
 4. PC2: python drone_3d_viewer.py -> fuente "Serial" -> Iniciar.
 Probar sin helices la primera vez. Cerrar el monitor serial de Arduino antes de abrir la interfaz o el visor.
 Requiere: pip install pyserial matplotlib (PC1) y pip install pyserial (PC2).
+
+Diagnostico (firmware con eco)
+------------------------------
+- La interfaz muestra arriba una linea "Dron: ..." con lo que el dron aplica DE VERDAD:
+  si recibe comandos, si esta armado, el throttle y los PID que tiene la Skyline32.
+  Hay que cargar el firmware nuevo en la ESP de la PC Y en la del dron.
+- "NO recibe comandos": revisar esp32_dron_mac[] (FIN_ESP_PC) y esp32_pc_mac[] (FIN_ESP_DRON).
+  Cada ESP imprime su propia MAC al arrancar (monitor serial, 115200).
+- Monitor serial de la ESP del dron: cada 0.5 s imprime arm, thr, referencias, PID y
+  "enlace OK" o "SIN COMANDOS (failsafe)".
+- Failsafe: si el dron no recibe comandos en 0.5 s, desarma y pone throttle a 0. Para volver
+  a armar hay que pulsar DESARMAR en la interfaz. La ESP de la PC hace lo mismo si la
+  interfaz deja de mandar datos 1 s (interfaz cerrada o colgada).
+- Solo se aceptan paquetes de la MAC configurada; si otra placa transmite, se ignora y sale
+  "AVISO: ... paquete(s) ignorados de otra placa XX:XX:..." en la barra de estado.
+- PID: por defecto se CONSERVAN los de la Skyline32 (se leen y se muestran). Solo se escriben
+  los de la interfaz si se marca "Aplicar estos PID al dron"; al desmarcarlo se restauran los
+  originales. Boton "FC" = volver a los valores leidos de la Skyline32.
+- Throttle <= 10 % con el dron armado: la Skyline32 lo toma como "throttle abajo" y no corrige.

@@ -1,6 +1,6 @@
 //// ESP32 #3: conectada por USB a la 2da PC (visor 3D)
 //// Solo RECIBE por ESP-NOW los angulos que manda la ESP del dron y los
-//// imprime por serial como "roll,pitch,yaw". No necesita ninguna MAC de destino.
+//// imprime por serial como "roll,pitch,yaw". No necesita MAC de destino (la del dron es opcional, para filtrar).
 //// Para ESP32 Arduino core 3.x
 
 #include <esp_now.h>
@@ -21,9 +21,18 @@ struct esp_now_msg {
   int16_t yawd;
 };
 
+// ============================================================
+//  OPCIONAL: MAC de la ESP del dron. Si se pone, solo se aceptan sus datos
+//  (si otra placa transmite, no se mezclan sus angulos en el visor).
+//  Mientras este en {0,0,0,0,0,0} se acepta cualquier placa.
+// ============================================================
+uint8_t esp32_dron_mac[] = {0x04, 0xB2, 0x47, 0x83, 0x0C, 0xD4};
+
 //callback de recepcion (firma del core 3.x)
 void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *datas, int data_len) {
   if (data_len < (int)sizeof(esp_now_msg)) return;  // ignora paquetes incompletos
+  static const uint8_t ceros[6] = {0, 0, 0, 0, 0, 0};
+  if (memcmp(esp32_dron_mac, ceros, 6) != 0 && memcmp(info->src_addr, esp32_dron_mac, 6) != 0) return;
 
   esp_now_msg msg_rec;
   memcpy(&msg_rec, datas, sizeof(msg_rec));
